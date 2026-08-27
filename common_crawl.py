@@ -1,74 +1,47 @@
-"""
-Common Crawl Extraction — mining YouTube URLs from the web's largest open dataset.
-
-Common Crawl (commoncrawl.org) is a nonprofit that crawls the web monthly and
-makes the data freely available on AWS S3. Each monthly crawl captures 2-3 billion
-web pages in WARC (Web ARChive) format, totaling ~200-400 TB uncompressed.
-The full archive exceeds 9.5 petabytes across all crawls.
-
-Why Common Crawl is the highest-yield, lowest-effort source:
-  - Billions of web pages contain YouTube links (embeds, shares, references)
-  - The data is already crawled and sitting on AWS — we just need to extract
-  - No rate limiting, no API quotas, no YouTube interaction at all
-  - Processing is embarrassingly parallel: each WARC file is independent
-  - With 32k CPUs on AWS, we can process the entire archive in hours
-
-The extraction pipeline:
-  1. List WARC files from Common Crawl's S3 index (thousands of files per crawl)
-  2. Stream each WARC file (gzipped, ~1GB each)
-  3. Regex-extract YouTube video URLs from HTML content
-  4. Parse out video IDs, validate structurally, dedup
-  5. Output unique video IDs
-
-Conservative estimate: each monthly crawl contains 500M-1B YouTube URLs.
-After dedup across crawls: 2-5B unique video IDs.
-
-This demo shows the extraction logic on sample HTML content, since downloading
-actual WARC files requires significant bandwidth. The regex patterns are
-production-ready.
-
-Ref: https://commoncrawl.org/get-started
-Ref: https://registry.opendata.aws/commoncrawl/
-"""
+# common_crawl.py -- extract youtube video IDs from Common Crawl
+#
+# Common Crawl has 300B+ archived web pages on S3. Tons of them link to
+# youtube. Two extraction modes:
+#
+# 1. Index-only: query the CC index API for youtube.com/watch URLs,
+#    pull video IDs straight from the URL field. Fast, no WARC download.
+#
+# 2. WARC fetch: download the actual HTML via byte-range requests to
+#    data.commoncrawl.org, regex out all embedded video IDs (related
+#    videos, embeds, etc). Slower but way higher yield per record.
+#
+# No auth needed -- the index API and S3 bucket are both public.
 
 import re
+import json
 import gzip
-import io
-from video_id import extract_video_ids_from_text, is_valid_video_id
+import asyncio
+import aiohttp
+from video_id import is_valid_video_id
+from config import SSL_CONTEXT
 
+CC_INDEX_BASE = "https://index.commoncrawl.org"
+CC_DATA_BASE = "https://data.commoncrawl.org"
 
-# All known URL patterns where YouTube video IDs appear on the web
+# latest available crawl -- bump this as new ones come out
+CC_INDEX = "CC-MAIN-2025-08"
+
 YOUTUBE_URL_PATTERNS = [
-    # Standard watch URLs
     re.compile(r'youtube\.com/watch\?[^\s"\'<>]*v=([A-Za-z0-9_-]{11})'),
-    # Short URLs
     re.compile(r'youtu\.be/([A-Za-z0-9_-]{11})'),
-    # Embed URLs (very common in web pages — iframe embeds)
     re.compile(r'youtube\.com/embed/([A-Za-z0-9_-]{11})'),
-    # Legacy embed format
     re.compile(r'youtube\.com/v/([A-Za-z0-9_-]{11})'),
-    # Shorts URLs
     re.compile(r'youtube\.com/shorts/([A-Za-z0-9_-]{11})'),
-    # YouTube-nocookie (privacy-enhanced embeds)
     re.compile(r'youtube-nocookie\.com/embed/([A-Za-z0-9_-]{11})'),
-    # Thumbnail URLs (pages that hotlink YouTube thumbnails)
     re.compile(r'i\.ytimg\.com/vi/([A-Za-z0-9_-]{11})'),
     re.compile(r'img\.youtube\.com/vi/([A-Za-z0-9_-]{11})'),
 ]
 
+VIDEO_ID_FROM_URL = re.compile(r'[?&]v=([A-Za-z0-9_-]{11})')
 
-def extract_youtube_ids_from_html(html: str) -> set[str]:
-    """
-    Extract all YouTube video IDs from an HTML page.
 
-    We check multiple URL patterns because YouTube videos appear in many
-    forms on the web: direct links, iframe embeds, Open Graph tags,
-    JSON-LD structured data, JavaScript variables, and even thumbnail
-    hotlinks. Each pattern catches a different embedding style.
-
-    The regex approach is fast (~10ms per MB of HTML) and doesn't require
-    HTML parsing, making it suitable for processing terabytes of WARC data.
-    """
+def extract_youtube_ids_from_html(html):
+    """Regex all youtube video IDs out of an HTML string."""
     ids = set()
     for pattern in YOUTUBE_URL_PATTERNS:
         for match in pattern.finditer(html):
@@ -78,133 +51,158 @@ def extract_youtube_ids_from_html(html: str) -> set[str]:
     return ids
 
 
-def process_warc_chunk(data: bytes) -> set[str]:
-    """
-    Process a chunk of WARC data and extract YouTube video IDs.
-
-    WARC files contain HTTP responses as sequential records. Each record
-    has a header section and a body (the HTML content). We decode the
-    body as UTF-8 (ignoring errors for binary content) and run our
-    extraction regex on the text.
-
-    In production, this would use the `warcio` library for proper WARC
-    parsing. For the POC, we do a simple text extraction — the regex
-    patterns are robust enough to handle raw WARC content.
-    """
+def process_warc_chunk(data):
+    """Extract IDs from a raw WARC data chunk."""
     try:
         text = data.decode("utf-8", errors="ignore")
     except Exception:
         return set()
-
     return extract_youtube_ids_from_html(text)
 
 
-def simulate_common_crawl_extraction() -> dict:
-    """
-    Simulate Common Crawl extraction with realistic sample HTML.
-
-    Since downloading actual WARC files (1GB+ each) is impractical for a POC demo,
-    we construct sample HTML that represents the variety of YouTube URL formats
-    found on real web pages. This validates that our regex patterns correctly
-    extract IDs from all known embedding styles.
-
-    In production, we would:
-      1. Use boto3 to list WARC files from s3://commoncrawl/
-      2. Stream each file through gzip decompression
-      3. Process each WARC record through extract_youtube_ids_from_html()
-      4. Aggregate unique IDs across all files
-      5. Run on EMR/Spark across 32k CPUs for full-archive processing
-    """
-    # Sample HTML representing different embedding styles found on real web pages
-    sample_pages = [
-        # Blog post with standard YouTube link
-        """
-        <html><body>
-        <p>Check out this video: <a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">click here</a></p>
-        <p>Also see: https://youtu.be/jNQXAC9IVRw for more info.</p>
-        </body></html>
-        """,
-
-        # Page with iframe embed (most common embedding method)
-        """
-        <html><body>
-        <iframe width="560" height="315" src="https://www.youtube.com/embed/kJQP7kiw5Fk"
-         frameborder="0" allowfullscreen></iframe>
-        <iframe src="https://www.youtube-nocookie.com/embed/9bZkp7q19f0"></iframe>
-        </body></html>
-        """,
-
-        # Open Graph / meta tags (social sharing metadata)
-        """
-        <html><head>
-        <meta property="og:video" content="https://www.youtube.com/v/JGwWNGJdvx8" />
-        <meta property="og:image" content="https://i.ytimg.com/vi/RgKAFK5djSk/maxresdefault.jpg" />
-        </head><body>
-        <a href="https://www.youtube.com/shorts/abc123defgI">Watch the short</a>
-        </body></html>
-        """,
-
-        # JavaScript with YouTube URLs (common in React/Angular apps)
-        """
-        <script>
-        var videoId = "M7lc1UVf-VE";
-        var config = {
-            url: "https://www.youtube.com/watch?v=OPf0YbXqDm0&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
-            embed: "https://youtube.com/embed/hY7m5jjJ9mM"
-        };
-        </script>
-        """,
-
-        # Forum/comment with multiple links
-        """
-        <div class="comment">
-        Great compilation!
-        https://www.youtube.com/watch?v=L_jWHffIx5E
-        https://youtu.be/fJ9rUzIMcZQ
-        https://www.youtube.com/watch?v=YQHsXMglC9A&t=120
-        https://youtube.com/shorts/2Vv-BfVoq4g
-        </div>
-        """,
+async def query_cc_index(session, url_prefix, limit=100, crawl=CC_INDEX):
+    """Query Common Crawl's index API for URLs matching a prefix.
+    Returns list of index records (dicts with url, filename, offset, length)."""
+    index_url = f"{CC_INDEX_BASE}/{crawl}-index"
+    params = [
+        ("url", url_prefix),
+        ("output", "json"),
+        ("limit", str(limit)),
+        ("filter", "mime:text/html"),
+        ("filter", "status:200"),
     ]
+    try:
+        async with session.get(index_url, params=params,
+                               timeout=aiohttp.ClientTimeout(total=30),
+                               ssl=SSL_CONTEXT) as resp:
+            if resp.status != 200:
+                return []
+            text = await resp.text()
+            records = []
+            for line in text.strip().splitlines():
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            return records
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return []
 
+
+def extract_ids_from_index_records(records):
+    """Pull video IDs from the URL field of index records (no WARC download)."""
+    ids = set()
+    for rec in records:
+        url = rec.get("url", "")
+        for match in VIDEO_ID_FROM_URL.finditer(url):
+            vid = match.group(1)
+            if is_valid_video_id(vid):
+                ids.add(vid)
+    return ids
+
+
+async def fetch_warc_record(session, filename, offset, length):
+    """Fetch a single WARC record via byte-range from data.commoncrawl.org."""
+    url = f"{CC_DATA_BASE}/{filename}"
+    end = int(offset) + int(length) - 1
+    headers = {"Range": f"bytes={offset}-{end}"}
+    try:
+        async with session.get(url, headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=30),
+                               ssl=SSL_CONTEXT) as resp:
+            if resp.status not in (200, 206):
+                return ""
+            data = await resp.read()
+            try:
+                text = gzip.decompress(data).decode("utf-8", errors="ignore")
+            except (gzip.BadGzipFile, OSError):
+                text = data.decode("utf-8", errors="ignore")
+            return text
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return ""
+
+
+async def harvest_from_index(prefixes, limit_per_prefix=50, concurrency=3, fetch_warc=False):
+    """Query the CC index for youtube watch URLs and extract video IDs.
+
+    If fetch_warc=True, also downloads the WARC records to get related video IDs
+    from the page HTML (much higher yield but slower).
+    """
     all_ids = set()
-    per_page_stats = []
+    semaphore = asyncio.Semaphore(concurrency)
 
-    for i, html in enumerate(sample_pages):
-        ids = extract_youtube_ids_from_html(html)
-        all_ids.update(ids)
-        per_page_stats.append({"page": i + 1, "ids_found": len(ids), "ids": ids})
+    async def _process_prefix(session, prefix):
+        async with semaphore:
+            records = await query_cc_index(session, prefix, limit=limit_per_prefix)
+            if not records:
+                return prefix, set()
 
-    return {
-        "total_unique_ids": len(all_ids),
-        "all_ids": all_ids,
-        "per_page": per_page_stats,
-    }
+            # always get IDs from the index URLs themselves
+            ids = extract_ids_from_index_records(records)
+
+            # optionally fetch WARC records for embedded IDs
+            if fetch_warc:
+                for rec in records[:5]:  # limit WARC fetches per prefix
+                    fn = rec.get("filename", "")
+                    off = rec.get("offset", "")
+                    ln = rec.get("length", "")
+                    if fn and off and ln:
+                        html = await fetch_warc_record(session, fn, off, ln)
+                        if html:
+                            ids.update(extract_youtube_ids_from_html(html))
+
+            return prefix, ids
+
+    connector = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300, ssl=SSL_CONTEXT)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        tasks = [_process_prefix(session, p) for p in prefixes]
+        results = await asyncio.gather(*tasks)
+
+        for prefix, ids in results:
+            new = ids - all_ids
+            all_ids.update(ids)
+            if ids:
+                print(f"    {prefix}: {len(ids)} IDs ({len(new)} new)")
+
+    return all_ids
 
 
-def demo():
-    """Demonstrate Common Crawl extraction logic."""
+async def demo():
     print("=== Common Crawl Extraction Demo ===\n")
 
-    result = simulate_common_crawl_extraction()
+    # query the CC index for youtube watch pages with specific ID prefixes
+    prefixes = [
+        "youtube.com/watch?v=dQ*",
+        "youtube.com/watch?v=jN*",
+        "youtube.com/watch?v=kJ*",
+        "youtube.com/watch?v=9b*",
+        "youtube.com/watch?v=hT*",
+    ]
 
-    print(f"Processed {len(result['per_page'])} sample HTML pages:\n")
-    for page_stat in result["per_page"]:
-        print(f"  Page {page_stat['page']}: {page_stat['ids_found']} IDs found — {page_stat['ids']}")
+    print(f"  Mode 1: Index-only (fast, IDs from URLs)\n")
+    index_ids = await harvest_from_index(prefixes, limit_per_prefix=50, concurrency=3, fetch_warc=False)
+    print(f"\n  Index-only: {len(index_ids)} unique IDs")
+    if index_ids:
+        print(f"  Sample: {list(index_ids)[:8]}")
 
-    print(f"\n  Total unique IDs extracted: {result['total_unique_ids']}")
-    print(f"  All IDs: {result['all_ids']}")
+    print(f"\n  Mode 2: Index + WARC fetch (slower, higher yield)\n")
+    warc_ids = await harvest_from_index(prefixes[:3], limit_per_prefix=20, concurrency=2, fetch_warc=True)
+    extra = warc_ids - index_ids
+    print(f"\n  With WARC: {len(warc_ids)} unique IDs ({len(extra)} extra from page HTML)")
+    if extra:
+        print(f"  Extra sample: {list(extra)[:8]}")
 
-    # Scale projection
-    print(f"\n=== Scale Projection ===")
-    print(f"  Common Crawl monthly crawl: ~2.5 billion pages")
-    print(f"  Estimated pages with YouTube links: ~5-10%")
-    print(f"  Avg YouTube IDs per page with links: ~2-3")
-    print(f"  Estimated IDs per crawl: 250M - 750M")
-    print(f"  Across 12 monthly crawls (deduped): 2-5B unique video IDs")
-    print(f"  Processing: ~1000 WARC files × ~1GB each = ~1TB per crawl")
-    print(f"  At 32k CPUs on AWS EMR: ~2-4 hours per crawl")
+    total = index_ids | warc_ids
+    print(f"\n  Total: {len(total)} unique IDs from {len(prefixes)} prefixes")
+
+    print(f"\n=== Scale ===")
+    avg = len(index_ids) / len(prefixes) if prefixes else 0
+    print(f"  {avg:.0f} IDs/prefix (index-only)")
+    print(f"  youtube.com/watch has millions of indexed pages per crawl")
+    print(f"  WARC fetch multiplies yield ~5-10x (related videos in HTML)")
+    print(f"  ~2.5B pages/crawl, ~5-10% have youtube links")
+    print(f"  Estimated: 2-5B unique IDs across 12 monthly crawls")
 
 
 if __name__ == "__main__":
-    demo()
+    asyncio.run(demo())
