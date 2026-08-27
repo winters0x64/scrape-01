@@ -12,7 +12,7 @@ YouTube video IDs are 64-bit integers encoded as 11-character URL-safe base64 st
 
 Two-phase pipeline: **Discovery** (find candidate IDs from structured sources) + **Validation** (confirm existence via thumbnail CDN).
 
-### Discovery Methods
+### Discovery Methods (Direct Video ID Discovery)
 
 | Method | How it Works | Estimated Yield |
 |--------|-------------|-----------------|
@@ -20,6 +20,16 @@ Two-phase pipeline: **Discovery** (find candidate IDs from structured sources) +
 | UU Playlist | Convert 106M+ channel IDs (UC→UU) to enumerate all uploads | 5-10B IDs |
 | Graph Crawl | BFS through YouTube recommendation graph via InnerTube `/next` | 2-5B IDs |
 | Search Enum | Systematic InnerTube search queries (bigrams, dates, categories) | 500M-1B IDs |
+| RD Mix Playlists | Auto-generated mixes (`RD` + videoId) surface alternative recs | 1-3B IDs |
+
+### Long-Tail Methods (Channel Discovery → UU Expansion)
+
+| Method | How it Works | Estimated Yield |
+|--------|-------------|-----------------|
+| Comment Mining | Extract commenter channel IDs from video comments | 10M+ channels |
+| Channel Graph | BFS through featured channels / subscriptions | 50M+ channels |
+| Handle Brute-Force | Enumerate short `/@xxx` handles (89% hit rate on 3-char) | 1-5M channels |
+| TubeCensus | 106M channels from Internet Archive (pip-installable) | 106M channels |
 
 ### Validation
 
@@ -62,6 +72,34 @@ Built and verified 7 modules:
    - 8 regex patterns covering all YouTube URL formats
 9. **main.py** — End-to-end orchestrator running all modules
    - Full POC run: 463 unique video IDs discovered
+
+### Day 1 — Long-Tail Research & Implementation
+
+Researched the long-tail problem: random brute-force is infeasible (2^64 keyspace, 15B videos = 1 hit per 1.23B random IDs = 44 days per hit at 320 req/s). Studied:
+- "Dialing for Videos" (McGrady et al., 2023) — exploits YouTube search case-insensitivity to test 1,024 IDs per query, but still a sampling technique not a harvesting one
+- "Counting YouTube Videos via Random Prefix Sampling" (Zhou et al., IMC 2011) — 5-char prefix queries on YouTube search API
+- TubeCensus (2026) — 106M+ channels from Internet Archive, pip-installable dataset
+- oEmbed endpoint (`youtube.com/oembed`) — works as existence oracle but 47x slower than thumbnail CDN (6.7 vs 320 req/s)
+
+**Key insight**: The long-tail strategy is channel discovery, not ID guessing. Every channel found = ~100 videos via UU playlist.
+
+Built and verified 4 new long-tail modules:
+
+7. **comment_mining.py** — Extract commenter `authorChannelId` from video comments via InnerTube `/next` continuation tokens
+   - Verified: 241 unique channels from 5 seed videos (48 channels/video avg)
+   - Recursive: discovered videos' comments yield more channels
+8. **channel_expand.py** — BFS through channel graph (featured channels, homepage, about tab)
+   - Verified: 3 seeds → 100 channels, 375 video IDs from homepages
+   - Complements video-level BFS: 1 channel = ~100 videos vs ~15 from video recs
+9. **handle_bruteforce.py** — Enumerate short YouTube handles (`/@xxx`) via InnerTube `/navigation/resolve_url`
+   - Verified: **89% hit rate** on 3-char handles (180/200)
+   - 3-char space = 35,594 handles, 4-char = 1.3M, 5-char = 48.7M — all brute-forceable
+10. **mix_playlist.py** — Auto-generated RD Mix playlists (`RD` + videoId) via InnerTube
+    - Verified: 75 unique videos from 5 seeds
+    - Surfaces different recommendations than `/next` sidebar
+
+Updated **main.py** orchestrator to run all 10 modules end-to-end:
+- Full POC run: **1,083 unique video IDs** + **251 unique channels** discovered
 
 ### Issues Encountered & Fixed
 
